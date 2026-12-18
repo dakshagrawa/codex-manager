@@ -57,3 +57,24 @@ The reader supports regular uncompressed `rollout-*.jsonl` logs under `sessions`
 Limitations: the scan covers at most 5,000 candidate logs; metadata is read from the first 1 MiB; records above 2 MiB are skipped; each selected log is read up to 128 MiB and exported text is limited to 2 MiB, with omission indicators. The most recent messages may be omitted by these bounds. Active writes, damaged files, compressed logs, database-only history, and newer event formats may prevent complete recovery. The current project path may differ from the original session after a rename or move; no cross-project search is performed. The redaction of recognizable credential patterns is best-effort and does not guarantee that confidential data is absent. Keep Business and personal data separate. Do not use recovery or account switching to avoid usage restrictions. Resume through the original authorized account when its allowance is available.
 
 The offline reader is tested with synthetic fixtures based on Codex's public rollout event schema; it has not been tested against your actual local history.
+
+## Quick installation (private repository)
+
+Authenticate GitHub CLI separately, if not already signed in. Configure its Git credential helper if necessary:
+
+```sh
+gh auth setup-git
+```
+
+Download the bootstrap and inspect it before executing:
+
+```sh
+gh api -H 'Accept: application/vnd.github.raw+json' 'repos/dakshagrawa/codex-manager/contents/install.sh?ref=main' > /tmp/codex-manager-install.sh
+bash /tmp/codex-manager-install.sh
+```
+
+The bootstrap fetches the pinned v0.3.0 tag through your existing Git credentials, verifies its commit and the Python installer's SHA-256, and asks for native installer consent. This is not independent signature verification. A private repository requires authentication; do not paste secret tokens into a curl command. No Codex login is performed. Subsequent updates use `codex-manager update`.
+
+## Historical versions
+
+All six implementations are recorded in the linear commit history. The original Bash prototypes are recoverable at commits `9914876` and `87ed8d5`; v3 is tagged `prototype-v3.0.0`. Development releases are tagged `v0.1.0`, `v0.2.0`, and `v0.3.0`. The current source tree has no duplicate legacy installer directory.
