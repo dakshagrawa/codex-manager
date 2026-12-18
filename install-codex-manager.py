@@ -17,7 +17,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
-VERSION = '3.0.0'
+VERSION = '0.1.0'
 HOME = Path.home()
 BIN = HOME / '.local/bin'
 STATE = HOME / '.local/state/codex-manager'
@@ -30,6 +30,9 @@ OLD_HASHES = {
 BEGIN = '# >>> codex-manager managed >>>'
 END = '# <<< codex-manager managed <<<'
 MARKER = b'# CODEX_MANAGER_MANAGED_V3\n'
+LEGACY_V3 = 'df931754bc86b26a1dd9dc879f45c0ff06f1cabf765111711fe67b4964cde482'
+OLD_HASHES.add(LEGACY_V3)
+UPDATE_REPOSITORY = 'https://github.com/dakshagrawa/codex-manager.git'
 
 class Problem(Exception): pass
 
@@ -115,7 +118,11 @@ def profile_ready(name, create=False):
     return p
 
 def codex_run(name, args, cwd=None, create=False):
-    exe = require_codex(); p = profile_ready(name, create)
+    exe = require_codex()
+    if args and args[0] in ('login','logout') and list(args)!=['login','status']:
+        say('Authentication changes can replace or revoke your existing login.')
+        if ask('Type '+name+' to authorize (Enter cancels): ').strip()!=name: return 0
+    p = profile_ready(name, create)
     env = dict(os.environ)
     for k in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_ACCESS_TOKEN', 'CODEX_AUTH_TOKEN'):
         env.pop(k, None)
@@ -311,10 +318,12 @@ def menu():
     while True:
         root=project()
         say('\n========== CODEX MANAGER '+VERSION+' ==========\nProject: '+display(root))
-        say('1) Sign in / change login\n2) Check login status\n3) Launch Codex\n4) Resume a conversation\n5) Resume latest conversation\n6) Sign out\n7) Save fresh project checkpoint\n8) Import existing handoff file\n9) View checkpoint history\n10) Continue from reviewed checkpoint\n0) Exit')
+        say('1) Sign in / change login\n2) Check login status\n3) Launch Codex\n4) Resume a conversation\n5) Resume latest conversation\n6) Sign out\n7) Save fresh project checkpoint\n8) Import existing handoff file\n9) View checkpoint history\n10) Continue from reviewed checkpoint\n11) Update\n12) Rollback\n0) Exit')
         try:
             a=ask('Select: ').strip()
             if a=='0': return 0
+            if a=='11': update(); continue
+            if a=='12': rollback(); continue
             if a in ('7','8'): save_checkpoint(root,'fresh' if a=='7' else 'imported'); continue
             if a in ('9','10'): review(root,a=='10'); continue
             actions={'1':(['login'],'Sign in'), '2':(['login','status'],'Check login status'), '3':([], 'Launch'), '4':(['resume'],'Resume'), '5':(['resume','--last'],'Resume latest'), '6':(['logout'],'Sign out')}
@@ -327,7 +336,7 @@ def menu():
             say('\nInput closed.'); return 0
         except KeyboardInterrupt:
             say('\nCanceled.'); continue
-        except (Problem,OSError,ValueError,subprocess.TimeoutExpired) as e: say('Error: '+display(e))
+        except (Problem,OSError,ValueError,SyntaxError,subprocess.TimeoutExpired) as e: say('Error: '+display(e))
 
 def old_hash(p):
     try: return digest(regular(p,512*1024)) in OLD_HASHES
@@ -360,7 +369,7 @@ def shell_config(old):
 def legacy_candidates(src,target):
     roots={HOME,HOME/'Downloads',HOME/'.local/bin',src.parent,Path('/mnt/chromeos/MyFiles/Downloads')}
     result=[]
-    pattern=re.compile(r'codex-manager(?:-v[12])?(?:\s*\(\d+\))?(?:\.sh)?(?:\.bak)?$')
+    pattern=re.compile(r'(?:install-)?codex-manager(?:-v[12])?(?:\s*\(\d+\))?(?:\.sh|\.py)?(?:\.bak)?$')
     for folder in sorted(roots,key=str):
         try:
             for p in folder.iterdir():
@@ -408,6 +417,12 @@ def install():
             if exists(p) and not (p.is_symlink() and os.readlink(p)=='codex-manager'): raise Problem('Shortcut changed during review: '+str(p))
         old_target=regular(target,512*1024) if exists(target) else None
         old_mode=stat.S_IMODE(target.stat().st_mode) if old_target is not None else 0o700
+        if old_target is not None and old_target!=payload and managed_script(target):
+            mkdir_private(STATE/'versions')
+            v=payload_version(old_target)
+            backup=STATE/'versions'/(v+'-'+digest(old_target)[:16]+'.py')
+            if not exists(backup): atomic(backup,old_target,0o600)
+            elif regular(backup,512*1024)!=old_target: raise Problem('Rollback backup collision.')
         rc_existed=exists(rc); made=[]; changed_target=False; changed_rc=False
         try:
             atomic(target,payload,0o700); changed_target=True
@@ -434,6 +449,88 @@ def install():
     say('\nInstalled. Run: exec bash\nThen: codex-manager\nNo profile credentials or project files were modified.')
     return 0
 
+def version_tuple(v):
+    if not re.fullmatch(r'0|[1-9][0-9]*',v.split('.')[0]) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',v): raise Problem('Invalid version.')
+    return tuple(map(int,v.split('.')))
+
+def payload_version(data):
+    import ast
+    if MARKER not in data[:300]: raise Problem('Missing manager marker.')
+    tree=ast.parse(data.decode('utf-8'))
+    values=[n.value.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='VERSION' for t in n.targets) and isinstance(n.value,ast.Constant) and isinstance(n.value.value,str)]
+    if len(values)!=1: raise Problem('Invalid manager version declaration.')
+    version_tuple(values[0]); compile(tree,'<candidate>','exec')
+    return values[0]
+
+def release_git(*args,cwd=None):
+    # Explicit remote only; never use project repository state or run fetched hooks.
+    exe=shutil.which('git')
+    if not exe: raise Problem('Git is required for updates.')
+    env={k:v for k,v in os.environ.items() if not k.startswith('GIT_')}
+    env['GIT_TERMINAL_PROMPT']='0'
+    r=subprocess.run([exe,'-c','core.hooksPath=/dev/null','-c','protocol.ext.allow=never','-c','protocol.file.allow=never',*args],cwd=cwd,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90)
+    if r.returncode: raise Problem('Git update command failed: '+display(r.stderr.decode(errors='replace')[-1000:]))
+    return r.stdout
+
+def installed_bytes():
+    target=BIN/'codex-manager'
+    if not exists(target) or target.is_symlink(): raise Problem('Install the manager before updating.')
+    safe_dir(BIN)
+    return target,regular(target,512*1024)
+
+def replace_installed(candidate,expected):
+    mkdir_private(STATE); mkdir_private(STATE/'versions')
+    with locked(STATE/'install.lock'):
+        target,old=installed_bytes()
+        if old!=expected: raise Problem('Installed manager changed during review; retry.')
+        prev=STATE/'versions'/(payload_version(old)+'-'+digest(old)[:16]+'.py')
+        if not exists(prev): atomic(prev,old,0o600)
+        elif regular(prev,512*1024)!=old: raise Problem('Rollback backup collision.')
+        atomic(target,candidate,0o700)
+
+def update():
+    target,old=installed_bytes(); installed=payload_version(old)
+    say('Checking '+UPDATE_REPOSITORY+' for versioned Git tags. No code runs during the check.')
+    lines=release_git('ls-remote','--tags','--refs',UPDATE_REPOSITORY).decode('ascii').splitlines()
+    tags=[]
+    for line in lines:
+        fields=line.split()
+        if len(fields)==2 and re.fullmatch(r'[0-9a-f]{40,64}',fields[0]) and re.fullmatch(r'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+',fields[1]):
+            v=fields[1].split('/v')[-1]; tags.append((version_tuple(v),v,fields[0],fields[1]))
+    newer=[x for x in tags if x[0]>version_tuple(installed)]
+    if not newer: say('No newer release tag found.'); return 0
+    _,v,refhash,ref=max(newer)
+    with tempfile.TemporaryDirectory(prefix='codex-manager-update-') as d:
+        release_git('init','--bare',d)
+        release_git('fetch','--no-tags','--depth=1',UPDATE_REPOSITORY,ref,cwd=d)
+        fetched=release_git('rev-parse','FETCH_HEAD',cwd=d).decode().strip()
+        if fetched!=refhash: raise Problem('Remote tag changed; retry after verifying the release.')
+        commit=release_git('rev-parse',fetched+'^{commit}',cwd=d).decode().strip()
+        candidate=release_git('show',commit+':install-codex-manager.py',cwd=d)
+    if len(candidate)>512*1024 or payload_version(candidate)!=v: raise Problem('Candidate version does not match tag.')
+    say('Installed: '+installed+' | Candidate: '+v+'\nCommit: '+commit+'\nSHA-256: '+digest(candidate))
+    say('Trust boundary: GitHub HTTPS and repository write access. Tags are not signature-verified; review the source/commit before approving.')
+    if ask('Type UPDATE '+v+' to install this exact candidate: ').strip()!='UPDATE '+v: return 0
+    replace_installed(candidate,old); say('Updated to '+v+'. Restart the manager. Profile files unchanged by updater.'); return 0
+
+def rollback():
+    target,old=installed_bytes(); folder=STATE/'versions'
+    if not exists(folder): say('No rollback versions.'); return 0
+    safe_dir(folder,True); rows=[]
+    for p in sorted(folder.glob('*.py')):
+        try:
+            b=regular(p,512*1024); v=payload_version(b)
+            if p.name!=v+'-'+digest(b)[:16]+'.py': continue
+            if b!=old: rows.append((v,b))
+        except (Problem,OSError,ValueError,SyntaxError): continue
+    if not rows: say('No previous version available.'); return 0
+    for i,(v,b) in enumerate(rows,1): say('%d) %s | %s'%(i,v,digest(b)[:16]))
+    raw=ask('Version to restore (0 cancels): ').strip()
+    if not raw.isdigit() or not 1<=int(raw)<=len(rows): return 0
+    v,candidate=rows[int(raw)-1]
+    if ask('Type ROLLBACK '+v+' to restore: ').strip()!='ROLLBACK '+v: return 0
+    replace_installed(candidate,old); say('Restored '+v+'. Restart the manager.'); return 0
+
 def main():
     os.umask(0o077)
     args=sys.argv[1:]; name=Path(sys.argv[0]).name
@@ -443,11 +540,13 @@ def main():
         return codex_run(profile,args,create=bool(args and args[0]=='login' and args[1:]!=['status']))
     if args==['--version']: say(VERSION); return 0
     if args==['--install'] or (name=='install-codex-manager.py' and not args): return install()
-    if args: say('Usage: codex-manager [--version]'); return 2
+    if args==['update']: return update()
+    if args==['rollback']: return rollback()
+    if args: say('Usage: codex-manager [--version|--install|update|rollback]'); return 0 if args in (['--help'],['-h']) else 2
     return menu()
 
 if __name__=='__main__':
     try: sys.exit(main())
     except (KeyboardInterrupt,EOFError): say('\nCanceled.'); sys.exit(130)
-    except (Problem,OSError,ValueError,subprocess.TimeoutExpired) as e:
+    except (Problem,OSError,ValueError,SyntaxError,subprocess.TimeoutExpired) as e:
         say('Error: '+display(e)); sys.exit(1)
