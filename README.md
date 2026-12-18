@@ -29,3 +29,21 @@ Rollback changes the manager program only. It does not restore or revoke account
 ## Privacy and intended use
 
 No manager telemetry, no credential copying, no session database merging, no automatic quota rotation. Native Codex communicates with its provider and may refresh credentials. Checkpoint handoffs are manually reviewed, may contain confidential data, and must be authorized; they are new conversations, not exact resumption. Do not use account switching to circumvent usage limits. Work and personal data must stay separated according to your organization's policies. See NOTICE.md and SECURITY.md.
+
+## v0.2.0 features
+
+```sh
+codex-manager doctor
+codex-manager profiles
+codex-manager adopt client /absolute/path/to/existing/codex-home
+codex-manager bind secondary    # from the intended project
+codex-manager run --bound       # still confirms the launch
+codex-manager run primary -- resume
+codex-manager run secondary -- resume --last
+```
+
+Default profiles retain their original names/paths. Additional named profiles adopt existing directories without moving or copying anything. Workspace binding is private manager metadata, never repository configuration; it only applies when explicitly requested with `run --bound` or shown as a hint in the interactive picker. A managed login/logout requires typing the profile name. The raw `codex` command is unchanged. Primary retains its native credential-store setting, additional profiles use file storage. Refusal due to missing/unreadable auth, unsafe symlink, or profile overlap is deliberate: do not change permissions or sign in again without checking with the account owner.
+
+Existing checkpoint history is preserved, with optional source profile provenance on new captures. Checkpoints still use a user-reviewed new conversation, not cross-account resume. The adapter registry contains Codex only; future providers require dedicated, tested authentication and session boundaries.
+
+Run regression tests with `python3 -m unittest discover -s tests -v`. The tests use a fake Codex CLI and temporary homes and never connect to provider accounts.

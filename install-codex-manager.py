@@ -17,7 +17,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 HOME = Path.home()
 BIN = HOME / '.local/bin'
 STATE = HOME / '.local/state/codex-manager'
@@ -30,8 +30,10 @@ OLD_HASHES = {
 BEGIN = '# >>> codex-manager managed >>>'
 END = '# <<< codex-manager managed <<<'
 MARKER = b'# CODEX_MANAGER_MANAGED_V3\n'
+# Marker retained for compatibility with the existing installer.
 LEGACY_V3 = 'df931754bc86b26a1dd9dc879f45c0ff06f1cabf765111711fe67b4964cde482'
 OLD_HASHES.add(LEGACY_V3)
+DEFAULT_PROFILES = dict(PROFILES)
 UPDATE_REPOSITORY = 'https://github.com/dakshagrawa/codex-manager.git'
 
 class Problem(Exception): pass
@@ -96,47 +98,144 @@ def require_codex():
     if not exe: raise Problem('Codex is not on PATH. Install the official Codex CLI first.')
     return exe
 
+def load_settings():
+    p = STATE / 'settings.json'
+    if not exists(p): return {'profiles':{}, 'bindings':{}}
+    safe_dir(STATE, True)
+    st = p.lstat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
+        raise Problem('Unsafe manager settings.')
+    data = json.loads(regular(p, 128*1024))
+    if not isinstance(data, dict) or not isinstance(data.get('profiles'),dict) or not isinstance(data.get('bindings'),dict):
+        raise Problem('Invalid manager settings.')
+    return data
+
+def refresh_profiles():
+    PROFILES.clear(); PROFILES.update(DEFAULT_PROFILES)
+    for name, path in load_settings()['profiles'].items():
+        if not valid_name(name) or name in DEFAULT_PROFILES or not isinstance(path,str) or not Path(path).is_absolute():
+            raise Problem('Invalid registered profile.')
+        PROFILES[name] = Path(path)
+
+def valid_name(name): return bool(re.fullmatch(r'[a-z][a-z0-9_-]{0,31}',name))
+
+def change_settings(fn):
+    mkdir_private(STATE)
+    with locked(STATE/'settings.lock'):
+        data = load_settings(); fn(data)
+        atomic(STATE/'settings.json',json.dumps(data,indent=2,sort_keys=True).encode())
+    refresh_profiles()
+
 def profile_ready(name, create=False):
+    if name not in PROFILES: raise Problem('Unknown profile: '+display(name))
     p = PROFILES[name]
     if not exists(p):
-        if not create: raise Problem('Profile does not exist. Sign in first: ' + str(p))
-        if not yes('Create private profile directory ' + str(p) + '?'): raise Problem('Canceled.')
+        if not create: raise Problem('Profile does not exist: '+display(p))
+        if name not in DEFAULT_PROFILES: raise Problem('Register an existing directory first.')
+        if not yes('Create private profile directory '+display(p)+'?'): raise Problem('Canceled.')
         p.mkdir(mode=0o700)
     safe_dir(p)
-    other = PROFILES['secondary' if name == 'primary' else 'primary']
-    if exists(other) and p.samefile(other): raise Problem('Both account homes point to the same directory.')
-    # Do not change existing credentials/configuration or follow shared sensitive paths.
-    for rel in ('auth.json', '.credentials.json', 'config.toml', 'sessions', 'archived_sessions', 'session_index.jsonl'):
-        item = p / rel
-        if item.is_symlink(): raise Problem('Shared or symlinked profile state: ' + str(item))
-        if exists(item) and exists(other / rel) and item.samefile(other / rel):
-            raise Problem('Profiles share sensitive state: ' + rel)
-        if rel in ('auth.json','.credentials.json') and exists(item):
-            s = item.stat()
-            if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or s.st_uid != os.getuid() or s.st_mode & 0o077:
-                raise Problem('Unsafe credential file permissions or hardlink: ' + str(item))
+    if p in (HOME,Path('/')) or p==STATE or STATE in p.parents or p in STATE.parents: raise Problem('Unsafe profile root.')
+    if p.resolve() != p: raise Problem('Profile path contains a symbolic link: '+display(p))
+    if p.stat().st_mode & 0o022: raise Problem('Profile directory is group/world writable.')
+    for other_name, other in PROFILES.items():
+        if name == other_name: continue
+        if p.resolve()==other.resolve() or p.resolve() in other.resolve().parents or other.resolve() in p.resolve().parents:
+            raise Problem('Profiles overlap: '+name+' and '+other_name)
+        if exists(other) and p.samefile(other): raise Problem('Profiles share a directory.')
+    for rel in ('auth.json','.credentials.json','config.toml','sessions','archived_sessions','session_index.jsonl'):
+        item = p/rel
+        if item.is_symlink(): raise Problem('Symlinked profile state: '+display(item))
+        if not exists(item): continue
+        for other_name,other in PROFILES.items():
+            if other_name != name and exists(other/rel) and item.samefile(other/rel):
+                raise Problem('Profiles share sensitive state: '+rel)
+        if rel in ('auth.json','.credentials.json'):
+            st=item.stat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:
+                raise Problem('Unsafe credential file: '+display(item))
     return p
 
-def codex_run(name, args, cwd=None, create=False):
-    exe = require_codex()
-    if args and args[0] in ('login','logout') and list(args)!=['login','status']:
-        say('Authentication changes can replace or revoke your existing login.')
-        if ask('Type '+name+' to authorize (Enter cancels): ').strip()!=name: return 0
-    p = profile_ready(name, create)
-    env = dict(os.environ)
-    for k in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_ACCESS_TOKEN', 'CODEX_AUTH_TOKEN'):
-        env.pop(k, None)
-    env['CODEX_HOME'] = str(p)
-    prefix = [exe]
-    if name == 'secondary':
-        # Protect the secondary profile from accidentally using a shared OS keyring.
-        if any('cli_auth_credentials_store' in a for a in args):
-            raise Problem('Auth storage overrides are not supported by the secondary shortcut.')
-        prefix += ['-c', 'cli_auth_credentials_store="file"']
-    say('Account: ' + name + ' | Directory: ' + display(cwd or Path.cwd()))
-    result = subprocess.run(prefix + list(args), env=env, cwd=cwd).returncode
-    if result: say('Codex exited with status %s. No retry or account switch performed.' % result)
-    return result
+class CodexAdapter:
+    """Only launches the native CLI. Never opens credential contents."""
+    def run(self,name,args,cwd=None,create=False):
+        exe=require_codex(); args=list(args)
+        # Keep the manager's launch boundary narrow. Bare codex remains unchanged.
+        if any(a in ('-c','--config','-p','--profile','--config-profile') or a.startswith(('--config=','--profile=','--config-profile=','-c','-p')) for a in args if a.startswith('-')):
+            raise Problem('Managed launches do not accept configuration/profile overrides. Use native Codex separately for advanced configuration.')
+        mutating=bool(args and args[0] in ('login','logout') and args != ['login','status'])
+        # Restrict recognized commands; unknown commands may expose alternate auth entrypoints.
+        if args and args[0] not in ('login','logout','resume','exec','review','fork','--help','-h','--version','-V') and args[0].startswith('-'):
+            if any(a in ('login','logout') for a in args): raise Problem('Use an explicit login/logout command, not leading flags.')
+        if mutating:
+            say('WARNING: native '+args[0]+' may replace/revoke credentials in '+name+'.')
+            if name=='primary': say('Primary may be your Business account. Do not change it unless authorized by your organization.')
+            if ask('Type '+name+' to authorize this authentication operation (Enter cancels): ').strip()!=name: return 0
+        p=profile_ready(name,create)
+        # Additional profiles use file storage only; the primary retains native behavior.
+        # No migration from keyring or fallback to another login.
+        if name != 'primary' and not exists(p/'auth.json') and not mutating and args not in (['--help'],['-h'],['--version'],['-V'],['login','status']):
+            raise Problem('No local auth.json for this profile. No login will be created automatically. Existing keyring credentials are not migrated; use the original native CLI if appropriate.')
+        env=dict(os.environ)
+        for k in ('OPENAI_API_KEY','CODEX_API_KEY','CODEX_ACCESS_TOKEN','OPENAI_ACCESS_TOKEN','CODEX_AUTH_TOKEN','OPENAI_BASE_URL','CODEX_HOME'):
+            env.pop(k,None)
+        env['CODEX_HOME']=str(p)
+        say('Profile: '+name+' | Home: '+display(p)+' | Project: '+display(cwd or Path.cwd()))
+        # Preserve the primary's original native credential-store behavior.
+        prefix=[exe] if name=='primary' else [exe,'-c','cli_auth_credentials_store="file"']
+        result=subprocess.run([*prefix,*args],env=env,cwd=cwd).returncode
+        if result: say('Codex exited with status %s. No automatic retry or account switch.'%result)
+        return result
+
+ADAPTERS={'codex':CodexAdapter()}
+def codex_run(name,args,cwd=None,create=False): return ADAPTERS['codex'].run(name,args,cwd,create)
+
+def list_profiles():
+    for name,p in PROFILES.items():
+        try:
+            profile_ready(name)
+            status='local auth file present (not verified)' if exists(p/'auth.json') else 'no local auth file (primary may use native keyring)' if name=='primary' else 'no local auth file'
+        except (Problem,OSError) as e: status='blocked: '+display(e)
+        say(name+' | '+display(p)+' | '+status)
+
+def adopt(name,path):
+    if not valid_name(name) or name in PROFILES: raise Problem('Use a new lowercase profile name.')
+    raw=Path(path).expanduser().absolute()
+    if raw.resolve()!=raw: raise Problem('Use a canonical path without symlinks.')
+    if not raw.is_dir(): raise Problem('Directory must already exist; no data will be moved.')
+    PROFILES[name]=raw
+    try: profile_ready(name)
+    finally: PROFILES.pop(name,None)
+    if not yes('Register existing directory '+display(raw)+' as '+name+' (no copying or login)?'): return
+    def save(data):
+        if name in data['profiles']: raise Problem('Name already registered.')
+        data['profiles'][name]=str(raw)
+    change_settings(save)
+    try: profile_ready(name)
+    except Problem: say('Registered but blocked by safety checks; inspect before use.')
+
+def binding(root):
+    name=load_settings()['bindings'].get(str(root))
+    if name is not None and name not in PROFILES: raise Problem('Workspace points to an unknown profile.')
+    return name
+
+def bind(name):
+    root=project()
+    if root in (HOME,Path('/')): raise Problem('Refusing to bind home or filesystem root.')
+    if name not in PROFILES: raise Problem('Unknown profile.')
+    profile_ready(name)
+    if not yes('Bind '+display(root)+' to '+name+'? Launches still require your explicit selection/consent.'): return
+    change_settings(lambda data:data['bindings'].__setitem__(str(root),name))
+
+def doctor():
+    say('Manager '+VERSION+' | '+display(STATE))
+    say('Codex executable: '+display(shutil.which('codex') or 'not found'))
+    say('Git executable: '+display(shutil.which('git') or 'not found'))
+    say('No auth file contents read; no provider calls made.')
+    list_profiles()
+    say('Workspace binding: '+str(binding(project()) or 'none'))
+    say('Managed shortcut: '+display(shutil.which('codex2') or 'not found'))
+    say('Note: native token validity, managed workspace policy, and keyring state are not verified.')
 
 def git(root, *args):
     if not shutil.which('git'): raise Problem('Git is not available.')
@@ -198,6 +297,8 @@ def checkpoint_dir(root, create=False):
 
 def parse_checkpoint(p, root):
     if p.is_symlink(): raise Problem('Symlinked checkpoint refused.')
+    st=p.lstat()
+    if st.st_uid!=os.getuid() or st.st_mode&0o077 or st.st_nlink!=1: raise Problem('Unsafe checkpoint permissions.')
     obj = json.loads(regular(p,MAX_TEXT*8).decode('utf-8'))
     if not isinstance(obj,dict) or obj.get('project') != str(root) or obj.get('id') != p.stem:
         raise Problem('Invalid checkpoint identity.')
@@ -263,10 +364,12 @@ def save_checkpoint(root, source):
     if not yes('Save this exact text privately? Confirm it contains no secrets or unauthorized data.'): return
     if source=='fresh' and not yes('Is this a newly generated summary of the current project and conversation?'):
         source='imported'
+    origin=ask('Source profile name (optional; Enter if unknown): ').strip()
+    if origin and origin not in PROFILES: raise Problem('Unknown source profile; no checkpoint saved.')
     snap=fingerprint(root)
     now=time.time(); ident=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex
     obj={'version':1,'id':ident,'project':str(root),'created':now,'source':source,
-         'snapshot':snap,'text':t,'sha256':digest(t.encode())}
+         'snapshot':snap,'source_profile':origin or None,'text':t,'sha256':digest(t.encode())}
     d=checkpoint_dir(root,True)
     atomic(d/(ident+'.json'),json.dumps(obj,ensure_ascii=True,indent=2).encode())
     say('Saved privately: '+stamp(now)+' | '+ident[:15])
@@ -288,7 +391,7 @@ def review(root, launch=False):
     obj=select_checkpoint(root)
     if obj is None: return
     current=fingerprint(root); warnings=freshness(obj,current)
-    say('\nSaved: '+stamp(obj['created']))
+    say('\nSaved: '+stamp(obj['created'])+' | Source profile: '+display(obj.get('source_profile') or 'unrecorded'))
     if warnings:
         for w in warnings: say('WARNING: '+w)
     else: say('Git snapshot matches. Ignored files, external services and unsaved chat progress are not checked.')
@@ -310,20 +413,31 @@ def review(root, launch=False):
     codex_run(name,['--sandbox','read-only','--ask-for-approval','on-request',prompt],cwd=root)
 
 def choose():
-    say('\n1) Primary   '+str(PROFILES['primary'])+'\n2) Secondary '+str(PROFILES['secondary'])+'\n0) Back')
-    return {'1':'primary','2':'secondary'}.get(ask('Account: ').strip())
+    names=list(PROFILES)
+    pinned=binding(project())
+    for i,n in enumerate(names,1): say('%d) %s | %s%s'%(i,n,display(PROFILES[n]),' [workspace binding]' if n==pinned else ''))
+    say('0) Back')
+    raw=ask('Account: ').strip()
+    return names[int(raw)-1] if raw.isdigit() and 1<=int(raw)<=len(names) else None
 
 def menu():
     require_codex()
     while True:
         root=project()
         say('\n========== CODEX MANAGER '+VERSION+' ==========\nProject: '+display(root))
-        say('1) Sign in / change login\n2) Check login status\n3) Launch Codex\n4) Resume a conversation\n5) Resume latest conversation\n6) Sign out\n7) Save fresh project checkpoint\n8) Import existing handoff file\n9) View checkpoint history\n10) Continue from reviewed checkpoint\n11) Update\n12) Rollback\n0) Exit')
+        say('1) Sign in / change login\n2) Check login status\n3) Launch Codex\n4) Resume a conversation\n5) Resume latest conversation\n6) Sign out\n7) Save fresh project checkpoint\n8) Import existing handoff file\n9) View checkpoint history\n10) Continue from reviewed checkpoint\n11) List profiles\n12) Register existing profile\n13) Bind workspace\n14) Doctor\n15) Update\n16) Rollback\n0) Exit')
         try:
             a=ask('Select: ').strip()
             if a=='0': return 0
-            if a=='11': update(); continue
-            if a=='12': rollback(); continue
+            if a=='11': list_profiles(); continue
+            if a=='12': adopt(ask('Name: ').strip(),ask('Existing home path: ').strip()); continue
+            if a=='13':
+                name=choose()
+                if name: bind(name)
+                continue
+            if a=='14': doctor(); continue
+            if a=='15': update(); continue
+            if a=='16': rollback(); continue
             if a in ('7','8'): save_checkpoint(root,'fresh' if a=='7' else 'imported'); continue
             if a in ('9','10'): review(root,a=='10'); continue
             actions={'1':(['login'],'Sign in'), '2':(['login','status'],'Check login status'), '3':([], 'Launch'), '4':(['resume'],'Resume'), '5':(['resume','--last'],'Resume latest'), '6':(['logout'],'Sign out')}
@@ -534,16 +648,30 @@ def rollback():
 def main():
     os.umask(0o077)
     args=sys.argv[1:]; name=Path(sys.argv[0]).name
+    if args==['--version'] and name not in ('codex1','codex2'): say(VERSION); return 0
+    if args==['--install'] or (name=='install-codex-manager.py' and not args): return install()
+    refresh_profiles()
     if name in ('codex1','codex2'):
-        # An explicitly typed shortcut is consent to the native Codex command.
         profile='primary' if name=='codex1' else 'secondary'
         return codex_run(profile,args,create=bool(args and args[0]=='login' and args[1:]!=['status']))
-    if args==['--version']: say(VERSION); return 0
-    if args==['--install'] or (name=='install-codex-manager.py' and not args): return install()
+    if not args: return menu()
+    if args==['doctor']: doctor(); return 0
+    if args==['profiles']: list_profiles(); return 0
     if args==['update']: return update()
     if args==['rollback']: return rollback()
-    if args: say('Usage: codex-manager [--version|--install|update|rollback]'); return 0 if args in (['--help'],['-h']) else 2
-    return menu()
+    if len(args)==3 and args[0]=='adopt': adopt(args[1],args[2]); return 0
+    if len(args)==2 and args[0]=='bind': bind(args[1]); return 0
+    if args[0]=='run' and len(args)>=2:
+        profile=args[1]; native=args[2:]
+        if profile=='--bound':
+            profile=binding(project())
+            if not profile: raise Problem('No workspace binding. Select an explicit profile.')
+        if native[:1]==['--']: native=native[1:]
+        if profile not in PROFILES: raise Problem('Unknown profile: '+display(profile))
+        if not yes('Launch '+profile+' in '+display(Path.cwd())+'?'): return 0
+        return codex_run(profile,native)
+    say('Usage: codex-manager [--version|--install|doctor|profiles|adopt NAME PATH|bind NAME|run NAME|--bound [-- ARGS]|update|rollback]')
+    return 0 if args in (['--help'],['-h']) else 2
 
 if __name__=='__main__':
     try: sys.exit(main())
