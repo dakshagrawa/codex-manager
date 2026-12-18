@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 (candidate)
+- Add read-only, offline recovery of visible local conversation messages scoped to an explicit profile and project.
+- Save consent-gated private archives separately from handoff checkpoints; no provider invocation or automatic account switching.
+- Bound parsing and storage, reject unsafe rollout links, redact common credential patterns on a best-effort basis, and report incomplete reads.
+- Extend regression tests for recovery, isolation, malformed logs, cancellation and the exact v0.2.0 upgrade/rollback.
+
 ## 0.2.0 (candidate)
 - Add named existing-home adoption and read-only profile diagnostics.
 - Add private, explicit workspace binding and a small Codex adapter interface.

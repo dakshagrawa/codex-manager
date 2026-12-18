@@ -47,3 +47,13 @@ Default profiles retain their original names/paths. Additional named profiles ad
 Existing checkpoint history is preserved, with optional source profile provenance on new captures. Checkpoints still use a user-reviewed new conversation, not cross-account resume. The adapter registry contains Codex only; future providers require dedicated, tested authentication and session boundaries.
 
 Run regression tests with `python3 -m unittest discover -s tests -v`. The tests use a fake Codex CLI and temporary homes and never connect to provider accounts.
+
+## v0.3.0: Offline local conversation recovery
+
+From the intended project directory, run `codex-manager recover primary` (or choose menu option 17 and then a profile). Review the session ID and timestamp, select a session, and approve the private archive. No Codex process, AI request, sign-in, or model quota is required for recovery. The original logs and credentials are never written by this operation.
+
+The reader supports regular uncompressed `rollout-*.jsonl` logs under `sessions` and `archived_sessions`. It filters by recorded initial working directory and current Git workspace, skips nested independent repositories, and rejects unsafe symlinks and hardlinks. It extracts visible user and assistant message events only, excluding tool records, reasoning, account metadata, and attachments. It creates a unique 0600 Markdown file under `~/.local/state/codex-manager/recovery/PROFILE/PROJECT_HASH/`. The file is not added to the checkpoint transfer menu or sent to any provider. It is a local historical transcript, not a verified summary or a portable session.
+
+Limitations: the scan covers at most 5,000 candidate logs; metadata is read from the first 1 MiB; records above 2 MiB are skipped; each selected log is read up to 128 MiB and exported text is limited to 2 MiB, with omission indicators. The most recent messages may be omitted by these bounds. Active writes, damaged files, compressed logs, database-only history, and newer event formats may prevent complete recovery. The current project path may differ from the original session after a rename or move; no cross-project search is performed. The redaction of recognizable credential patterns is best-effort and does not guarantee that confidential data is absent. Keep Business and personal data separate. Do not use recovery or account switching to avoid usage restrictions. Resume through the original authorized account when its allowance is available.
+
+The offline reader is tested with synthetic fixtures based on Codex's public rollout event schema; it has not been tested against your actual local history.
